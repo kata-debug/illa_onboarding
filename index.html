@@ -481,6 +481,7 @@ footer p { color: var(--lighttext); margin-bottom: 0.8rem; font-size: 0.95rem; }
   <div class="progress-row">
     <div class="progress-label">Onboarding haladás</div>
     <div class="progress-stat"><span class="accent" id="p-done">0</span> / <span id="p-total">0</span> kész</div>
+    <div id="sync-status" style="font-size: 0.78rem; color: var(--gray); letter-spacing: 0.5px;">● Csatlakozás…</div>
     <button class="reset-btn" onclick="resetAll()">Állapot törlése</button>
   </div>
   <div class="progress-bar-bg">
@@ -805,32 +806,146 @@ footer p { color: var(--lighttext); margin-bottom: 0.8rem; font-size: 0.95rem; }
 </footer>
 
 <script>
-const STORAGE_KEY = 'illa-onboarding-state-v1';
+// =============================================================
+// === CONFIG — KVdb.io shared bucket ==========================
+// =============================================================
+const KVDB_BUCKET = 'NVzRpRnRiwzfFnr2kuWjVb';
+const KVDB_KEY    = 'state';
+// =============================================================
 
-function loadState() {
-  try {
-    return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
-  } catch (e) { return {}; }
+const STORAGE_KEY      = 'illa-onboarding-state-v1';
+const POLL_INTERVAL_MS = 5000;   // Minden 5 mp-ben lekéri a többiek változásait
+const SAVE_DEBOUNCE_MS = 800;    // Bejelölés után 0.8 mp-cel ment
+
+let saveTimer  = null;
+let isLoadingFromCloud = false;
+let lastSyncedHash = null;
+
+const KVDB_URL = `https://kvdb.io/${KVDB_BUCKET}/${KVDB_KEY}`;
+
+// ----- Local fallback (offline + cache) -----
+function loadLocal() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); }
+  catch (e) { return {}; }
 }
-function saveState(state) {
+function saveLocal(state) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
 }
 
-function init() {
-  const state = loadState();
+// ----- Cloud sync (KVdb.io) -----
+async function loadFromCloud() {
+  try {
+    const res = await fetch(KVDB_URL, { method: 'GET' });
+    if (res.status === 404) {
+      // még nincs érték, kezdjünk üresen
+      setSyncStatus('live');
+      return {};
+    }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const text = await res.text();
+    const parsed = JSON.parse(text);
+    const state = parsed.state || {};
+    setSyncStatus('live');
+    return state;
+  } catch (e) {
+    console.warn('Cloud load failed:', e);
+    setSyncStatus('offline');
+    return loadLocal();
+  }
+}
+
+async function saveToCloud(state) {
+  saveLocal(state); // mindig mentsünk lokálisan is
+  setSyncStatus('saving');
+  try {
+    const res = await fetch(KVDB_URL, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state, lastUpdate: Date.now() })
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    lastSyncedHash = JSON.stringify(state);
+    setSyncStatus('live');
+  } catch (e) {
+    console.warn('Cloud save failed:', e);
+    setSyncStatus('offline');
+  }
+}
+
+function debouncedSave() {
+  if (isLoadingFromCloud) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const state = collectState();
+    saveToCloud(state);
+  }, SAVE_DEBOUNCE_MS);
+}
+
+function collectState() {
+  const state = {};
+  document.querySelectorAll('.checklist input[type="checkbox"]').forEach(cb => {
+    if (cb.checked) state[cb.dataset.idx] = true;
+  });
+  return state;
+}
+
+function applyState(state) {
+  isLoadingFromCloud = true;
+  document.querySelectorAll('.checklist input[type="checkbox"]').forEach(cb => {
+    const should = !!state[cb.dataset.idx];
+    if (cb.checked !== should) {
+      cb.checked = should;
+    }
+    cb.closest('li').classList.toggle('done', cb.checked);
+  });
+  updateProgress();
+  isLoadingFromCloud = false;
+}
+
+// ----- Sync status indicator -----
+function setSyncStatus(status) {
+  const el = document.getElementById('sync-status');
+  if (!el) return;
+  const labels = {
+    live:    '● Élő — közös haladás',
+    saving:  '● Mentés…',
+    offline: '● Offline — csak helyi mentés',
+    init:    '● Csatlakozás…'
+  };
+  const colors = {
+    live:    'var(--accent)',
+    saving:  '#ffb74d',
+    offline: '#ef5350',
+    init:    'var(--gray)'
+  };
+  el.textContent = labels[status] || '';
+  el.style.color = colors[status] || 'var(--gray)';
+}
+
+// ----- Polling (live updates from others) -----
+async function pollFromCloud() {
+  if (!isConfigured()) return;
+  if (saveTimer) return; // ne polljunk, ha épp mentés van pendingben
+  try {
+    const cloudState = await loadFromCloud();
+    const cloudHash = JSON.stringify(cloudState);
+    if (cloudHash !== lastSyncedHash) {
+      applyState(cloudState);
+      lastSyncedHash = cloudHash;
+    }
+  } catch (e) { /* már logolva van */ }
+}
+
+// ----- Init -----
+async function init() {
+  setSyncStatus('init');
   const checkboxes = document.querySelectorAll('.checklist input[type="checkbox"]');
   checkboxes.forEach((cb, i) => {
     cb.dataset.idx = i;
-    if (state[i]) {
-      cb.checked = true;
-      cb.closest('li').classList.add('done');
-    }
-    cb.addEventListener('change', (e) => {
-      const newState = loadState();
-      newState[cb.dataset.idx] = cb.checked;
-      saveState(newState);
+    cb.addEventListener('change', () => {
       cb.closest('li').classList.toggle('done', cb.checked);
       updateProgress();
+      debouncedSave();
     });
     cb.closest('li').addEventListener('click', (e) => {
       if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'LABEL') {
@@ -840,7 +955,17 @@ function init() {
     });
   });
   buildModuleProgress();
-  updateProgress();
+
+  // Először lokális állapot, hogy ne legyen üres villanás
+  applyState(loadLocal());
+
+  // Aztán cloud-állapot (felülírja a lokálisat, ha van újabb)
+  const cloudState = await loadFromCloud();
+  applyState(cloudState);
+  lastSyncedHash = JSON.stringify(cloudState);
+
+  // Periodikus polling
+  setInterval(pollFromCloud, POLL_INTERVAL_MS);
 }
 
 function buildModuleProgress() {
@@ -848,7 +973,6 @@ function buildModuleProgress() {
   const modules = document.querySelectorAll('section.module');
   modules.forEach(m => {
     const num = m.dataset.mod;
-    const title = m.querySelector('.module-title').textContent;
     const div = document.createElement('div');
     div.className = 'pmod';
     div.dataset.mod = num;
@@ -858,14 +982,13 @@ function buildModuleProgress() {
 }
 
 function updateProgress() {
-  const all = document.querySelectorAll('.checklist input[type="checkbox"]');
+  const all  = document.querySelectorAll('.checklist input[type="checkbox"]');
   const done = document.querySelectorAll('.checklist input[type="checkbox"]:checked');
-  const pct = all.length === 0 ? 0 : Math.round((done.length / all.length) * 100);
-  document.getElementById('p-done').textContent = done.length;
+  const pct  = all.length === 0 ? 0 : Math.round((done.length / all.length) * 100);
+  document.getElementById('p-done').textContent  = done.length;
   document.getElementById('p-total').textContent = all.length;
-  document.getElementById('p-bar').style.width = pct + '%';
+  document.getElementById('p-bar').style.width   = pct + '%';
 
-  // per module
   document.querySelectorAll('section.module').forEach(m => {
     const num = m.dataset.mod;
     const a = m.querySelectorAll('.checklist input[type="checkbox"]');
@@ -879,14 +1002,14 @@ function updateProgress() {
   });
 }
 
-function resetAll() {
-  if (!confirm('Biztosan törlöd az összes bejelölt állapotot?')) return;
-  localStorage.removeItem(STORAGE_KEY);
+async function resetAll() {
+  if (!confirm('Biztosan törlöd az összes bejelölt állapotot? (Ez a közös állapotot is nullázza, mindenki látni fogja!)')) return;
   document.querySelectorAll('.checklist input[type="checkbox"]').forEach(cb => {
     cb.checked = false;
     cb.closest('li').classList.remove('done');
   });
   updateProgress();
+  await saveToCloud({});
 }
 
 document.addEventListener('DOMContentLoaded', init);
